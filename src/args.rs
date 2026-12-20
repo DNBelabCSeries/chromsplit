@@ -2,18 +2,10 @@ use clap::Parser;
 
 #[derive(Parser, Debug)]
 #[command(
-    author, 
-    version, 
+    author,
+    version,
     about = "Split large genome sequences into smaller fragments at N-stretches or intergenic regions",
-    long_about = "A tool for splitting large genome sequences into manageable fragments.\n\
-    It identifies suitable split points either at long stretches of N bases or in intergenic regions\n\
-    to avoid disrupting gene annotations. When a GFF/GTF file is provided, the tool ensures splits\n\
-    occur only between genes, maintaining the integrity of gene annotations.\n\
-    \n\
-    The tool outputs:\n\
-    - Split sequences in FASTA format (.fa)\n\
-    - Split positions in TSV format (.cutsite.tsv)\n\
-    - Adjusted annotation file if GFF/GTF is provided"
+    long_about = "Split a FASTA at N runs or safe annotation boundaries. Inputs may be gzip compressed (.gz). Outputs are plain FASTA, a 1-based inclusive TSV and optionally remapped annotations. Automatic splitting fails if no safe cut fits the current window."
 )]
 pub struct Args {
     /// Input genome sequence file in FASTA format
@@ -29,18 +21,18 @@ pub struct Args {
     pub prefix: String,
 
     /// Minimum length of consecutive N bases to be used as a split separator
-    #[arg(long = "Ns", default_value = "10", hide = true)]
+    #[arg(long = "Ns", default_value = "10")]
     pub num_n: usize,
 
-    /// Minimum length of output scaffold fragments (in base pairs)
+    /// Minimum length of non-final fragments (in base pairs)
     #[arg(long = "min_length", default_value = "300000000")]
     pub min_length: usize,
 
-    /// Maximum length of output scaffold fragments (in base pairs)
+    /// Target maximum length of output scaffold fragments (up to 10% extra to preserve annotations) (in base pairs)
     #[arg(long = "max_length", default_value = "500000000")]
     pub max_length: usize,
 
     /// Optional cut site file containing predefined split positions
     #[arg(long = "cut_site")]
     pub cut_site: Option<String>,
-} 
+}

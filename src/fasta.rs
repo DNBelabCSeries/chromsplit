@@ -1,280 +1,195 @@
-use anyhow::{anyhow, Result};
-use regex::Regex;
-use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter};
-
-use crate::args::Args;
-use crate::gene::{
-    find_nearest_intergenic_region_leftward, find_nearest_intergenic_region_rightward,
-    get_merged_gene_regions, is_in_intergenic, MergedGeneRegions,
+use crate::{
+    args::Args,
+    cutsite,
+    splitter::{self, Regions},
+    utils::reader,
 };
-use crate::utils::{create_n_pattern, process_fragment};
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{BufRead, Write},
+};
 
-/// Process FASTA file and split it based on criteria
-pub fn process_fasta(args: &Args) -> Result<()> {
-    // Read and process gene position information, merge overlapping regions
-    let gene_regions = get_merged_gene_regions(args.gtf.as_deref())?;
-
-    // Create N sequence pattern
-    let n_pattern = create_n_pattern(args.num_n);
-
-    // Open FASTA file for streaming processing
-    let file = File::open(&args.fa)?;
-    let reader = BufReader::new(file);
-
-    // Open output files
-    let mut out_fa = BufWriter::new(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(format!("{}.fa", args.prefix))?,
-    );
-    let mut out_txt = BufWriter::new(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(format!("{}.cutsite.tsv", args.prefix))?,
-    );
-
-    let mut current_id = String::new();
-    let mut current_sequence = String::new();
-
-    for line in reader.lines() {
-        let line = line?;
-
-        if line.starts_with('>') {
-            // Process previous sequence (if any)
-            if !current_id.is_empty() && !current_sequence.is_empty() {
-                eprintln!(
-                    "Processing chromosome: {}, length: {}",
-                    current_id,
-                    current_sequence.len()
-                );
-                process_chromosome(
-                    &current_id,
-                    &current_sequence,
-                    &mut out_fa,
-                    &mut out_txt,
-                    args.min_length,
-                    args.max_length,
-                    &gene_regions,
-                    &n_pattern,
-                )?;
-            }
-
-            // Start new sequence
-            let header = line.trim_start_matches('>');
-            current_id = header
-                .split_whitespace()
-                .next()
-                .unwrap_or(header)
-                .to_string();
-            current_sequence.clear();
-        } else {
-            // Add sequence line (remove whitespace)
-            current_sequence.push_str(line.trim());
-        }
-    }
-
-    // Add last sequence
-    if !current_id.is_empty() && !current_sequence.is_empty() {
-        eprintln!(
-            "Processing chromosome: {}, length: {}",
-            current_id,
-            current_sequence.len()
-        );
-        process_chromosome(
-            &current_id,
-            &current_sequence,
-            &mut out_fa,
-            &mut out_txt,
-            args.min_length,
-            args.max_length,
-            &gene_regions,
-            &n_pattern,
-        )?;
-    }
-
-    Ok(())
+enum Event<'a> {
+    Bases(&'a [u8]),
+    End,
 }
 
-/// Process a single chromosome, dividing it into suitable fragments
-fn process_chromosome(
-    id: &str,
-    genome_sequence: &str,
-    out_fa: &mut impl std::io::Write,
-    out_txt: &mut impl std::io::Write,
-    min_fragment_length: usize,
-    max_fragment_length: usize,
-    gene_regions: &MergedGeneRegions,
-    n_pattern: &Regex,
-) -> Result<()> {
-    let mut current_position = 0;
-    let mut real_s = 0;
-    let real_len = genome_sequence.len();
-
-    while current_position < genome_sequence.len() {
-        match find_best_split_position(
-            genome_sequence,
-            current_position,
-            min_fragment_length,
-            max_fragment_length,
-            id,
-            gene_regions,
-            n_pattern,
-        )? {
-            Some((split_pos, fragment_length)) => {
-                let current_fragment = &genome_sequence[current_position..split_pos];
-                process_fragment(
-                    id,
-                    current_fragment,
-                    real_s,
-                    fragment_length,
-                    out_fa,
-                    out_txt,
-                    real_len,
-                )?;
-                current_position = split_pos;
-                real_s = split_pos;
-            }
-            None => {
-                let remaining_length = genome_sequence.len() - current_position;
-                if remaining_length > 0 {
-                    let remaining_fragment = &genome_sequence[current_position..];
-                    process_fragment(
-                        id,
-                        remaining_fragment,
-                        real_s,
-                        remaining_length,
-                        out_fa,
-                        out_txt,
-                        real_len,
-                    )?;
+// Only headers are assembled across buffer boundaries, even for unwrapped FASTA.
+fn scan(path: &str, mut visit: impl FnMut(&str, usize, Event) -> Result<()>) -> Result<()> {
+    let mut input = reader(path)?;
+    let mut id = String::new();
+    let mut header = Vec::new();
+    let mut line_start = true;
+    let mut offset = 0;
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let size = buf.len();
+        for chunk in buf.split_inclusive(|&b| b == b'\n') {
+            if !header.is_empty() || (line_start && chunk[0] == b'>') {
+                header.extend_from_slice(chunk);
+                if chunk.ends_with(b"\n") {
+                    if !id.is_empty() {
+                        visit(&id, offset, Event::End)?;
+                    }
+                    id = std::str::from_utf8(&header[1..])?
+                        .split_whitespace()
+                        .next()
+                        .context("Empty FASTA ID")?
+                        .into();
+                    header.clear();
+                    offset = 0;
                 }
-                break;
+            } else {
+                let bases = chunk.trim_ascii();
+                if !bases.is_empty() {
+                    ensure!(
+                        !id.is_empty() && bases.iter().all(u8::is_ascii_graphic),
+                        "Invalid FASTA near {id}:{offset}"
+                    );
+                    visit(&id, offset, Event::Bases(bases))?;
+                    offset += bases.len();
+                }
             }
+            line_start = chunk.ends_with(b"\n");
         }
+        input.consume(size);
     }
-    Ok(())
+    ensure!(
+        header.is_empty() && !id.is_empty(),
+        "Empty FASTA or incomplete header"
+    );
+    visit(&id, offset, Event::End)
 }
 
-/// Find the best position to split a sequence
-///
-/// This function tries to find suitable split points in the following order:
-/// 1. At N-stretches in intergenic regions
-/// 2. In intergenic regions near the target position
-/// 3. At a fallback position if no suitable intergenic region is found
-fn find_best_split_position(
-    genome_sequence: &str,
-    current_position: usize,
-    min_fragment_length: usize,
-    max_fragment_length: usize,
-    chr: &str,
-    gene_regions: &MergedGeneRegions,
-    n_pattern: &Regex,
-) -> Result<Option<(usize, usize)>> {
-    let total_length = genome_sequence.len();
-    let remaining_length = total_length - current_position;
+pub struct Genome {
+    pub cuts: Regions,
+    pub lengths: HashMap<String, usize>,
+}
 
-    if remaining_length <= max_fragment_length {
-        return Ok(None);
-    }
-
-    // Find split points at N sequences - this is usually the best choice
-    for cap in n_pattern.find_iter(&genome_sequence[current_position..]) {
-        let match_start = current_position + cap.start();
-        let fragment_length = match_start - current_position;
-
-        if fragment_length < min_fragment_length {
-            continue;
+pub fn plan(a: &Args, genes: &Regions) -> Result<Genome> {
+    let mut custom = a.cut_site.as_deref().map(cutsite::load).transpose()?;
+    let mut cuts = Regions::new();
+    let mut lengths = HashMap::new();
+    let mut names = HashSet::new();
+    let mut gaps = Vec::new();
+    let mut run = 0;
+    scan(&a.fa, |id, offset, event| {
+        match event {
+            Event::Bases(bases) if custom.is_none() => {
+                for (i, &b) in bases.iter().enumerate() {
+                    if b.eq_ignore_ascii_case(&b'N') {
+                        run += 1;
+                        if run == a.num_n {
+                            gaps.push(offset + i + 1 - run);
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+            Event::Bases(_) => (),
+            Event::End => {
+                ensure!(
+                    offset > 0 && lengths.insert(id.to_owned(), offset).is_none(),
+                    "Empty or duplicate sequence {id}"
+                );
+                let spans = genes.get(id).map_or(&[][..], Vec::as_slice);
+                ensure!(
+                    spans.last().is_none_or(|&(_, e)| e <= offset),
+                    "Annotation exceeds length of {id}"
+                );
+                let intervals = if let Some(map) = &mut custom {
+                    let Some(v) = map.remove(id) else {
+                        eprintln!("Skipping {id}: no custom intervals");
+                        return Ok(());
+                    };
+                    cutsite::validate(id, offset, &v, spans)?;
+                    v
+                } else {
+                    splitter::plan(id, offset, &gaps, spans, a)?
+                };
+                for i in 0..intervals.len() {
+                    ensure!(
+                        names.insert(cutsite::name(id, &intervals, i)),
+                        "Duplicate output ID for {id}"
+                    );
+                }
+                cuts.insert(id.into(), intervals);
+                gaps.clear();
+                run = 0;
+            }
         }
-
-        if fragment_length > max_fragment_length {
-            continue;
-        }
-
-        if is_in_intergenic(match_start, chr, gene_regions) {
-            eprintln!(
-                "Found suitable N-region split point at {}:{}",
-                chr, match_start
-            );
-            return Ok(Some((match_start, fragment_length)));
-        }
-    }
-
-    // Find suitable split points in intergenic regions
-    let target_pos = current_position + max_fragment_length;
-    eprintln!(
-        "Searching for intergenic split point near target position {}:{}",
-        chr, target_pos
-    );
-
-    // Find the nearest intergenic region (LEFTWARD ONLY)
-    let max_search_distance_left = 10000000; // 10 Mb search window
-    if let Some(intergenic_pos_left) = find_nearest_intergenic_region_leftward(
-        target_pos,
-        chr,
-        gene_regions,
-        max_search_distance_left,
-    ) {
-        // Since we only search leftward, intergenic_pos is guaranteed to be <= target_pos.
-        // Thus fragment_length is unconditionally <= max_fragment_length
-        let fragment_length = intergenic_pos_left - current_position;
-
-        // Check if fragment length is within acceptable range (must be >= min_fragment_length)
-        if min_fragment_length <= fragment_length && fragment_length <= max_fragment_length {
-            eprintln!(
-                "Found suitable intergenic split point at {}:{} (Leftward Search)",
-                chr, intergenic_pos_left
-            );
-            return Ok(Some((intergenic_pos_left, fragment_length)));
-        } else {
-            eprintln!("Leftward intergenic region at {}:{} was too short (length: {}, min req: {}). Falling back to rightward...", 
-                     chr, intergenic_pos_left, fragment_length, min_fragment_length);
-        }
-    }
-
-    // RIGHTWARD FALLBACK (WITH 10% TOLERANCE)
-    // If leftward search found a segment that was too short, or found nothing,
-    // we search rightward but with a strict max tolerance distance of up to 10% of max_length.
-    let max_search_distance_right = (max_fragment_length as f64 * 0.1) as usize;
-
-    if let Some(intergenic_pos_right) = find_nearest_intergenic_region_rightward(
-        target_pos,
-        chr,
-        gene_regions,
-        max_search_distance_right,
-    ) {
-        let fragment_length = intergenic_pos_right - current_position;
-        if fragment_length <= (max_fragment_length as f64 * 1.1) as usize {
-            eprintln!(
-                "Found suitable intergenic split point at {}:{} (Rightward Fallback, using 1.1x tolerance)",
-                chr, intergenic_pos_right
-            );
-            return Ok(Some((intergenic_pos_right, fragment_length)));
-        } else {
-            eprintln!(
-                "Rightward intergenic region at {}:{} exceeded 1.1x tolerance limit (length: {})",
-                chr, intergenic_pos_right, fragment_length
-            );
-        }
-    }
-
-    // If no suitable split point is found, use a fallback position near the target
-    let fallback_pos = target_pos;
-    let fallback_length = fallback_pos - current_position;
-
-    if fallback_length >= min_fragment_length {
-        eprintln!(
-            "Using forced split point at {}:{} (Note: may split gene regions)",
-            chr, fallback_pos
+        Ok(())
+    })?;
+    if let Some(map) = custom {
+        ensure!(
+            map.is_empty(),
+            "Unknown cut site chromosomes: {:?}",
+            map.keys()
         );
-        return Ok(Some((fallback_pos, fallback_length)));
     }
+    Ok(Genome { cuts, lengths })
+}
 
-    Err(anyhow!(
-        "Failed to find suitable split position near {}:{}",
-        chr,
-        target_pos
-    ))
+pub fn write(path: &str, g: &Genome, mut fa: impl Write, mut tsv: impl Write) -> Result<()> {
+    let mut index = 0;
+    let mut column = 0;
+    let mut seen = HashSet::new();
+    scan(path, |id, offset, event| {
+        let cuts = g.cuts.get(id).map_or(&[][..], Vec::as_slice);
+        match event {
+            Event::End => {
+                ensure!(
+                    index == cuts.len()
+                        && g.lengths.get(id) == Some(&offset)
+                        && seen.insert(id.to_owned()),
+                    "FASTA changed during processing: {id}"
+                );
+                index = 0;
+            }
+            Event::Bases(bases) => {
+                let limit = offset + bases.len();
+                while let Some(&(s, e)) = cuts.get(index) {
+                    if s > limit {
+                        break;
+                    }
+                    if s > offset {
+                        writeln!(fa, ">{}", cutsite::name(id, cuts, index))?;
+                        writeln!(tsv, "{id}\t{s}\t{e}")?;
+                    }
+                    let mut data = &bases[(s - 1).saturating_sub(offset)..e.min(limit) - offset];
+                    while !data.is_empty() {
+                        let n = data.len().min(60 - column);
+                        fa.write_all(&data[..n])?;
+                        column += n;
+                        data = &data[n..];
+                        if column == 60 {
+                            fa.write_all(b"\n")?;
+                            column = 0;
+                        }
+                    }
+                    if e > limit {
+                        break;
+                    }
+                    if column > 0 {
+                        fa.write_all(b"\n")?;
+                        column = 0;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    ensure!(
+        seen.len() == g.lengths.len(),
+        "FASTA changed during processing"
+    );
+    fa.flush()?;
+    tsv.flush()?;
+    Ok(())
 }

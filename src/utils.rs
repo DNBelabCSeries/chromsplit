@@ -1,50 +1,70 @@
-use anyhow::Result;
-use regex::Regex;
-use std::io::Write;
+use anyhow::{ensure, Context, Result};
+use flate2::read::MultiGzDecoder;
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
 
-/// Create a regex pattern for N-stretches based on user-specified length
-pub fn create_n_pattern(num_n: usize) -> Regex {
-    Regex::new(&format!(r"N{{{},}}", num_n)).unwrap()
-}
-
-pub fn process_fragment(
-    id: &str,
-    fragment: &str,
-    start_position: usize,
-    length: usize,
-    out_fa: &mut impl Write,
-    out_txt: &mut impl Write,
-    real_len: usize,
-) -> Result<()> {
-    let end = start_position + length - 1;
-    let start_position = start_position + 1;
-    let end = end + 1;
-
-    if real_len == length {
-        writeln!(out_fa, ">{}", id)?;
+pub fn reader(path: &str) -> Result<impl BufRead> {
+    let f = File::open(path).with_context(|| format!("Opening {path}"))?;
+    ensure!(f.metadata()?.is_file(), "Expected a regular file: {path}");
+    let input: Box<dyn Read> = if path.to_ascii_lowercase().ends_with(".gz") {
+        Box::new(MultiGzDecoder::new(f))
     } else {
-        writeln!(out_fa, ">{}_{}_{}", id, start_position, end)?;
-    }
-
-    // Output sequence with line breaks every 60 characters
-    for chunk in fragment.as_bytes().chunks(60) {
-        out_fa.write_all(chunk)?;
-        out_fa.write_all(b"\n")?;
-    }
-
-    writeln!(out_txt, "{}\t{}\t{}", id, start_position, end)?;
-    Ok(())
+        Box::new(f)
+    };
+    Ok(BufReader::with_capacity(256 * 1024, input))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub struct Output {
+    pub file: NamedTempFile,
+    path: PathBuf,
+}
 
-    #[test]
-    fn test_create_n_pattern() {
-        let pattern = create_n_pattern(5);
-        assert!(pattern.is_match("NNNNN"));
-        assert!(pattern.is_match("ATCNNNNNG"));
-        assert!(!pattern.is_match("NNNN"));
+impl Output {
+    pub fn new(path: String, inputs: &[&str]) -> Result<Self> {
+        let path = PathBuf::from(path);
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file(),
+                    "Refusing non-regular output {}",
+                    path.display()
+                );
+                for input in inputs {
+                    ensure!(
+                        fs::canonicalize(input)? != fs::canonicalize(&path)?,
+                        "Output would replace input {input}"
+                    );
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let other = fs::metadata(input)?;
+                        ensure!(
+                            (meta.dev(), meta.ino()) != (other.dev(), other.ino()),
+                            "Output aliases input {input}"
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Self {
+            file: NamedTempFile::new_in(dir)?,
+            path,
+        })
+    }
+    pub fn publish(self) -> Result<()> {
+        self.file
+            .persist(&self.path)
+            .with_context(|| format!("Publishing {}", self.path.display()))?;
+        Ok(())
     }
 }

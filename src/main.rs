@@ -1,71 +1,60 @@
+mod annotation;
 mod args;
+mod cutsite;
 mod fasta;
-mod gene;
-mod process;
+mod splitter;
 mod utils;
 
-use std::fs;
-use std::path::Path;
-use anyhow::{Result, anyhow};
-use clap::Parser;
-
+use anyhow::{ensure, Result};
 use args::Args;
-use process::{process_gxf, process_with_cut_sites};
-use fasta::process_fasta;
+use clap::Parser;
+use std::io::BufWriter;
+use utils::Output;
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-
-    if args.max_length <= args.min_length {
-        return Err(anyhow!("Maximum length must be greater than minimum length"));
+    let a = Args::parse();
+    ensure!(
+        a.min_length > 0 && a.max_length > a.min_length && a.num_n > 0,
+        "Require 0 < min_length < max_length and Ns > 0"
+    );
+    let mut inputs = vec![a.fa.as_str()];
+    inputs.extend(a.gtf.as_deref());
+    inputs.extend(a.cut_site.as_deref());
+    let mut fa = Output::new(format!("{}.fa", a.prefix), &inputs)?;
+    let mut tsv = Output::new(format!("{}.cutsite.tsv", a.prefix), &inputs)?;
+    let mut annotation = None;
+    let mut spans = splitter::Regions::new();
+    let mut regions = annotation::RegionIds::new();
+    if let Some(path) = &a.gtf {
+        let lower = path.to_ascii_lowercase();
+        let ext = lower
+            .strip_suffix(".gz")
+            .unwrap_or(&lower)
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        ensure!(
+            matches!(ext, "gtf" | "gff" | "gff3"),
+            "Expected GTF, GFF or GFF3, optionally gzip compressed"
+        );
+        annotation = Some(Output::new(format!("{}.{ext}", a.prefix), &inputs)?);
+        (spans, regions) = annotation::load(path)?;
     }
-
-    // Delete existing output files
-    for ext in &[".fa", ".cutsite.tsv"] {
-        let path = format!("{}{}", args.prefix, ext);
-        if Path::new(&path).exists() {
-            fs::remove_file(path)?;
-        }
+    let genome = fasta::plan(&a, &spans)?;
+    drop(spans);
+    if let (Some(path), Some(output)) = (&a.gtf, &mut annotation) {
+        annotation::write(path, &genome, &regions, BufWriter::new(&mut output.file))?;
     }
-
-    // If cut_site is provided, use it directly instead of computing split points
-    if let Some(cut_site_file) = &args.cut_site {
-        // Process genome using predefined cut sites
-        process_with_cut_sites(&args.fa, cut_site_file, &args.prefix)?;
-        
-        // If GTF/GFF file is provided, process it
-        if let Some(gxf_file) = &args.gtf {
-            if !gxf_file.to_lowercase().ends_with(".gff") && 
-               !gxf_file.to_lowercase().ends_with(".gff3") && 
-               !gxf_file.to_lowercase().ends_with(".gtf") {
-                return Err(anyhow!("Invalid file extension"));
-            }
-            
-            let out_gxf = format!("{}.{}", args.prefix, gxf_file.split('.').last().unwrap_or("gff"));
-            process_gxf(gxf_file, &format!("{}.cutsite.tsv", args.prefix), &out_gxf)?;
-        }
-        
-        return Ok(());
+    fasta::write(
+        &a.fa,
+        &genome,
+        BufWriter::new(&mut fa.file),
+        BufWriter::new(&mut tsv.file),
+    )?;
+    fa.publish()?;
+    tsv.publish()?;
+    if let Some(output) = annotation {
+        output.publish()?;
     }
-
-    // Process the FASTA file and split it based on criteria
-    process_fasta(&args)?;
-
-    // If GXF file is provided, process it
-    if let Some(gxf_file) = &args.gtf {
-        if !gxf_file.to_lowercase().ends_with(".gff") && 
-           !gxf_file.to_lowercase().ends_with(".gff3") && 
-           !gxf_file.to_lowercase().ends_with(".gtf") {
-            return Err(anyhow!("Invalid GXF file extension (must be gtf/gff/gff3)"));
-        }
-        
-        let ext = Path::new(gxf_file)
-            .extension()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| anyhow!("Invalid file extension"))?;
-            
-        process_gxf(gxf_file, &format!("{}.cutsite.tsv", args.prefix), &format!("{}.{}", args.prefix, ext))?;
-    }
-
     Ok(())
 }
